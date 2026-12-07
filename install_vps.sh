@@ -191,15 +191,24 @@ else
     SCRIPT_DIR="$(pwd)"
 fi
 
-# Smart Port Allocation (Cari Port Bebas: 8080, 8085, 8086, 8087, dst)
+# Smart Port Allocation (Cari Port Bebas: 8080, 8085, 8086, 8087, dst; lindungi port instance yang sedang stopped)
 find_free_port() {
     local start_port=8080
     local inst_name="$1"
     if [ "$inst_name" != "default" ]; then
         start_port=8085
     fi
+    local used_env_ports=""
+    for env_file in /opt/mc-examgo/.env /opt/mc-examgo-*/.env; do
+        [ -f "$env_file" ] || continue
+        local ep
+        ep=$(grep -E '^SERVER_PORT=' "$env_file" 2>/dev/null | head -n1 | cut -d'=' -f2 | tr -d ' "\r\n' || true)
+        if [ -n "$ep" ]; then
+            used_env_ports="${used_env_ports} ${ep}"
+        fi
+    done
     local port=$start_port
-    while ss -tulnp 2>/dev/null | grep -q ":${port} "; do
+    while ss -tulnp 2>/dev/null | grep -q ":${port} " || echo " ${used_env_ports} " | grep -q " ${port} "; do
         port=$((port + 1))
     done
     echo "$port"
@@ -617,12 +626,14 @@ deploy_instance() {
     local install_dir="/opt/mc-examgo"
     local service_name="mc-examgo"
     local db_name="mc_examgo"
+    local db_slug="default"
 
     if [ -n "$instance_tag" ] && [ "$instance_tag" != "default" ]; then
         instance_name="$instance_tag"
+        db_slug=$(echo "$instance_tag" | tr '-' '_')
         install_dir="/opt/mc-examgo-$instance_tag"
         service_name="mc-examgo-$instance_tag"
-        db_name="mc_examgo_$instance_tag"
+        db_name="mc_examgo_${db_slug}"
     fi
 
     echo -e "• Folder Target   : ${CYAN}${install_dir}${NC}"
@@ -694,9 +705,12 @@ deploy_instance() {
         log_success "PostgreSQL siap digunakan"
     fi
 
-    # Siapkan Database
+    # Siapkan Database (terisolasi per instance agar password antar instance tidak saling menimpa)
     log_check "Mengonfigurasi Database PostgreSQL '${db_name}'"
     local db_user="mc_user"
+    if [ "$instance_name" != "default" ]; then
+        db_user="mc_user_${db_slug}"
+    fi
     local db_pass=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 24)
 
     sudo -u postgres psql <<EOF >/dev/null 2>&1
@@ -717,7 +731,9 @@ EOF
     sudo -u postgres psql -c "ALTER USER $db_user WITH PASSWORD '$db_pass';" >/dev/null 2>&1
     sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE $db_name TO $db_user;" >/dev/null 2>&1
     sudo -u postgres psql -d $db_name -c "GRANT ALL ON SCHEMA public TO $db_user;" >/dev/null 2>&1
-    log_success "Database PostgreSQL '${db_name}' siap digunakan"
+    sudo -u postgres psql -d $db_name -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO $db_user;" >/dev/null 2>&1
+    sudo -u postgres psql -d $db_name -c "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO $db_user;" >/dev/null 2>&1
+    log_success "Database PostgreSQL '${db_name}' (User: '${db_user}') siap digunakan"
 
     # Siapkan Folder & Binary
     log_check "Menyiapkan direktori & file executable (${install_dir})"
@@ -789,6 +805,26 @@ EOF
     chmod 600 "$install_dir/.env"
     log_success "Konfigurasi .env berhasil dibuat dengan hak akses terproteksi (0600)"
 
+    # Buat system user unprivileged `mc-examgo` untuk isolasi proses aplikasi
+    local svc_user="root"
+    local svc_group_line=""
+    if ! id -u mc-examgo >/dev/null 2>&1; then
+        local nologin_bin="/usr/sbin/nologin"
+        [ -x "$nologin_bin" ] || nologin_bin="/sbin/nologin"
+        [ -x "$nologin_bin" ] || nologin_bin="/bin/false"
+        useradd --system --no-create-home --shell "$nologin_bin" mc-examgo 2>/dev/null || \
+        adduser --system --group --no-create-home --shell "$nologin_bin" mc-examgo 2>/dev/null || true
+    fi
+    if id -u mc-examgo >/dev/null 2>&1; then
+        svc_user="mc-examgo"
+        svc_group_line="Group=mc-examgo"
+        chown -R mc-examgo:mc-examgo "$install_dir"
+        chmod 750 "$install_dir"
+        chmod 750 "$install_dir/mc-exam-go-linux"
+        chmod 600 "$install_dir/.env"
+        log_success "Direktori ${install_dir} diisolasi ke system user non-root 'mc-examgo'"
+    fi
+
     # Service Systemd
     log_check "Mengonfigurasi Systemd Service (${service_name}.service)"
     cat <<EOF > /etc/systemd/system/${service_name}.service
@@ -799,12 +835,16 @@ Wants=postgresql.service
 
 [Service]
 Type=simple
-User=root
+User=${svc_user}
+${svc_group_line}
 WorkingDirectory=$install_dir
 ExecStart=$install_dir/mc-exam-go-linux
 Restart=always
 RestartSec=3s
+TimeoutStopSec=10s
 LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
 StandardOutput=journal
 StandardError=journal
 
@@ -1349,33 +1389,109 @@ install_mc_panel() {
     echo -e "   ${CYAN}${BOLD}🎛️  PASANG MC-PANEL (MCODE SERVER & APP MANAGER)${NC}"
     echo -e "${BOLD}============================================================${NC}"
     echo -e "MC-Panel adalah control panel ultra-ringan (<25MB RAM) yang"
-    echo -e "dioptimalkan untuk mengelola MC-ExamGO (Go) & Website Sekolah (Laravel)."
+    echo -e "dioptimalkan untuk mengelola MC-ExamGO (Go) & Website Sekolah."
     echo ""
 
-    local panel_port="9090"
-    prompt_var "Port Web Panel [9090]: " panel_port "9090"
+    # Deteksi instance ExamGO yang sudah terpasang lebih dulu
+    local existing_svcs=($(ls /etc/systemd/system/mc-examgo*.service /etc/systemd/system/mc-cbt*.service 2>/dev/null || true))
+    if [ ${#existing_svcs[@]} -gt 0 ]; then
+        log_info "Terdeteksi ${BOLD}${#existing_svcs[@]}${NC} instance MC-ExamGO terpasang lebih dulu."
+        log_info "Instance lama tidak akan ditimpa/dimatikan dan akan diadopsi otomatis oleh MC-Panel."
+        echo ""
+    fi
 
+    local default_panel_port="9090"
+    while ss -tulnp 2>/dev/null | grep -q ":${default_panel_port} "; do
+        default_panel_port=$((default_panel_port + 1))
+    done
+
+    local panel_port=""
+    prompt_var "Port Web Panel [${default_panel_port}]: " panel_port "$default_panel_port"
+
+    echo ""
+    echo -e "${YELLOW}${BOLD}--- Pilih Mode Stack MC-Panel ---${NC}"
+    echo -e "  ${CYAN}[1] Dedicated CBT Node${NC} (Rekomendasi: Hemat RAM, tanpa MySQL & PHP — khusus Go + PostgreSQL)"
+    echo -e "  ${CYAN}[2] Full Server Stack${NC}  (Lengkap: Go + PostgreSQL + MySQL/MariaDB + PHP-FPM untuk Laravel/RDM)"
+    local stack_mode="1"
+    prompt_var "Pilihan [1/2] [1]: " stack_mode "1"
+
+    local stack_flags="--dedicated-cbt"
+    if [ "$stack_mode" = "2" ]; then
+        stack_flags=""
+    fi
+
+    local panel_db="/etc/mc-panel/mc-panel.db"
+    local db_existed=false
+    local do_reset_admin=false
     local admin_user="admin"
-    prompt_var "Username Admin Panel [admin]: " admin_user "admin"
-
     local admin_pass=""
-    local gen_pass=$(generate_secure_password 16 2>/dev/null || echo "AdminMCode2026!")
-    prompt_var "Password Admin Panel [$gen_pass]: " admin_pass "$gen_pass"
+
+    if [ -s "$panel_db" ]; then
+        db_existed=true
+        log_info "Database MC-Panel (${panel_db}) sudah ada; akun admin & data site lama akan dipertahankan."
+        local reset_ans="N"
+        prompt_var "Reset password admin MC-Panel sekarang? [y/N]: " reset_ans "N"
+        reset_ans=$(echo "$reset_ans" | tr '[:upper:]' '[:lower:]')
+        if [ "$reset_ans" = "y" ] || [ "$reset_ans" = "yes" ]; then
+            do_reset_admin=true
+        fi
+    fi
+
+    if [ "$db_existed" = false ] || [ "$do_reset_admin" = true ]; then
+        prompt_var "Username Admin Panel [admin]: " admin_user "admin"
+        local gen_pass=$(openssl rand -base64 24 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 16 || echo "AdminMCode2026")
+        [ -z "$gen_pass" ] && gen_pass="AdminMCode2026"
+        prompt_var "Password Admin Panel [$gen_pass]: " admin_pass "$gen_pass"
+    fi
 
     wait_for_apt_lock
-    log_check "Menginstal dependensi dasar (Nginx, UFW, Database engines)"
-    apt-get update -y
-    apt-get install -y curl wget git unzip nginx certbot python3-certbot-nginx ufw postgresql
+    log_check "Mengunduh & menjalankan Universal Installer MC-Panel..."
+    local panel_installer_tmp="/tmp/mc_panel_install_$$.sh"
+    rm -f "$panel_installer_tmp"
+    if ! curl -fsSL "https://raw.githubusercontent.com/maulanacod3/MC-Panel-Relase/main/install.sh" -o "$panel_installer_tmp"; then
+        log_error "Gagal mengunduh script installer MC-Panel dari GitHub."
+        rm -f "$panel_installer_tmp"
+        return 1
+    fi
 
-    log_check "Menyiapkan direktori & service MC-Panel di /opt/mc-panel"
+    local installer_args=("--port=${panel_port}")
+    if [ -n "$stack_flags" ]; then
+        installer_args+=("$stack_flags")
+    fi
+    if [ "$db_existed" = false ] || [ "$do_reset_admin" = true ]; then
+        installer_args+=("--admin-user=${admin_user}" "--admin-pass=${admin_pass}")
+    fi
+    if [ "$do_reset_admin" = true ]; then
+        installer_args+=("--reset-admin")
+    fi
+
+    if ! bash "$panel_installer_tmp" "${installer_args[@]}"; then
+        rm -f "$panel_installer_tmp"
+        log_error "Proses instalasi MC-Panel mengalami kegagalan."
+        return 1
+    fi
+    rm -f "$panel_installer_tmp"
+
+    # Pastikan file env & unit systemd konsisten dengan port pilihan user, lalu restart agar aktif
+    local panel_env="/etc/mc-panel/mc-panel.env"
     mkdir -p /opt/mc-panel /etc/mc-panel /var/www
+    local jwt_secret=""
+    if [ -f "$panel_env" ]; then
+        jwt_secret=$(grep -E '^JWT_SECRET=' "$panel_env" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" || true)
+    fi
+    [ -z "$jwt_secret" ] && jwt_secret=$(openssl rand -hex 32 2>/dev/null || echo "MC-Panel-Secret-$(date +%s)")
 
-    curl -fsSL https://raw.githubusercontent.com/maulanacod3/MC-Panel-Relase/main/install.sh | bash || true
+    cat << EOF > "$panel_env"
+MC_PANEL_PORT=${panel_port}
+MC_PANEL_DB=${panel_db}
+JWT_SECRET=${jwt_secret}
+EOF
+    chmod 600 "$panel_env"
 
-    cat << EOF > /etc/systemd/system/mc-panel.service
+    cat << 'EOF' > /etc/systemd/system/mc-panel.service
 [Unit]
 Description=MC-Panel Server & App Control Daemon
-After=network.target nginx.service postgresql.service
+After=network.target nginx.service postgresql.service mysql.service mariadb.service
 
 [Service]
 Type=simple
@@ -1384,15 +1500,38 @@ WorkingDirectory=/opt/mc-panel
 ExecStart=/opt/mc-panel/mc-panel
 Restart=always
 RestartSec=5
-Environment=MC_PANEL_PORT=${panel_port}
-Environment=MC_PANEL_DB=/etc/mc-panel/mc-panel.db
+LimitNOFILE=65535
+EnvironmentFile=/etc/mc-panel/mc-panel.env
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    ufw allow "${panel_port}/tcp" || true
+    systemctl enable mc-panel >/dev/null 2>&1 || true
+    systemctl restart mc-panel
+
+    # Pastikan port ExamGO lama tanpa domain tidak terblokir UFW
+    if command -v ufw >/dev/null 2>&1; then
+        ufw allow "${panel_port}/tcp" comment "MC-Panel" >/dev/null 2>&1 || true
+        for env_file in /opt/mc-examgo/.env /opt/mc-examgo-*/.env; do
+            [ -f "$env_file" ] || continue
+            local ep
+            ep=$(grep -E '^SERVER_PORT=' "$env_file" 2>/dev/null | head -n1 | cut -d'=' -f2 | tr -d ' "\r\n' || true)
+            if echo "$ep" | grep -qE '^[0-9]+$' && [ "$ep" -gt 0 ] 2>/dev/null; then
+                if ! grep -Eq "(127\.0\.0\.1|localhost):${ep}\b" /etc/nginx/sites-enabled/*.conf 2>/dev/null; then
+                    ufw allow "${ep}/tcp" comment "MC-ExamGO" >/dev/null 2>&1 || true
+                fi
+            fi
+        done
+    fi
+
+    sleep 2
+    if systemctl is-active --quiet mc-panel.service; then
+        log_success "Service mc-panel.service AKTIF di port ${panel_port}"
+    else
+        log_warn "Service mc-panel belum merespons normal; cek: journalctl -u mc-panel -n 30 --no-pager"
+    fi
 
     local panel_domain=""
     prompt_var "Hubungkan domain langsung untuk MC-Panel? (contoh: panel.sekolah.sch.id, Enter jika via IP:Port): " panel_domain ""
@@ -1402,12 +1541,26 @@ EOF
     [ -z "$srv_ip" ] && srv_ip="IP_SERVER"
 
     if [ -n "$panel_domain" ]; then
-        log_check "Mengonfigurasi Nginx Reverse Proxy untuk ${panel_domain}"
-        cat << EOF > "/etc/nginx/sites-available/mc_panel.conf"
+        local install_ssl="Y"
+        prompt_var "Pasang Sertifikat SSL HTTPS Let's Encrypt untuk ${panel_domain}? [Y/n]: " install_ssl "Y"
+        install_ssl=$(echo "$install_ssl" | tr '[:upper:]' '[:lower:]')
+        if [ "$install_ssl" != "n" ] && [ "$install_ssl" != "no" ]; then
+            local ssl_email=""
+            prompt_var "Email untuk Sertifikat SSL Let's Encrypt (Enter untuk skip): " ssl_email ""
+            setup_nginx_domain "mc_panel" "$panel_domain" "$panel_port" "$ssl_email"
+            if [ -f "/etc/letsencrypt/live/${panel_domain}/fullchain.pem" ]; then
+                access_url="https://${panel_domain} (atau http://${srv_ip}:${panel_port})"
+            else
+                access_url="http://${panel_domain} (atau http://${srv_ip}:${panel_port})"
+            fi
+        else
+            log_check "Mengonfigurasi Nginx Reverse Proxy HTTP untuk ${panel_domain}"
+            cat << EOF > "/etc/nginx/sites-available/mc_panel.conf"
 server {
     listen 80;
     listen [::]:80;
     server_name ${panel_domain};
+    client_max_body_size 512M;
 
     location / {
         proxy_pass http://127.0.0.1:${panel_port};
@@ -1418,12 +1571,15 @@ server {
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 300s;
+        proxy_connect_timeout 300s;
     }
 }
 EOF
-        ln -sf "/etc/nginx/sites-available/mc_panel.conf" "/etc/nginx/sites-enabled/mc_panel.conf"
-        nginx -t && systemctl reload nginx
-        access_url="http://${panel_domain} (atau http://${srv_ip}:${panel_port})"
+            ln -sf "/etc/nginx/sites-available/mc_panel.conf" "/etc/nginx/sites-enabled/mc_panel.conf"
+            nginx -t && systemctl reload nginx
+            access_url="http://${panel_domain} (atau http://${srv_ip}:${panel_port})"
+        fi
     else
         access_url="http://${srv_ip}:${panel_port}"
     fi
@@ -1433,9 +1589,17 @@ EOF
     echo -e "   🎉 ${GREEN}${BOLD}INSTALASI MC-PANEL SELESAI & SIAP DIGUNAKAN!${NC}"
     echo -e "${BOLD}============================================================${NC}"
     echo -e "  URL Akses Panel : ${CYAN}${BOLD}${access_url}${NC}"
-    echo -e "  Username Admin  : ${YELLOW}${BOLD}${admin_user}${NC}"
-    echo -e "  Password Admin  : ${YELLOW}${BOLD}${admin_pass}${NC}"
+    if [ "$db_existed" = true ] && [ "$do_reset_admin" = false ]; then
+        echo -e "  Akun Panel      : ${YELLOW}Mempertahankan kredensial existing${NC}"
+    else
+        echo -e "  Username Admin  : ${YELLOW}${BOLD}${admin_user}${NC}"
+        echo -e "  Password Admin  : ${YELLOW}${BOLD}${admin_pass}${NC}"
+    fi
+    echo -e "  Mode Stack      : $([ "$stack_mode" = "2" ] && echo "Full Server Stack" || echo "Dedicated CBT Node (Hemat RAM)")"
     echo -e "  Port Internal   : ${panel_port}"
+    if [ ${#existing_svcs[@]} -gt 0 ]; then
+        echo -e "  ExamGO Terdeteksi: ${GREEN}${#existing_svcs[@]} instance${NC} (otomatis diadopsi di menu Sites)"
+    fi
     echo -e "  Service Daemon  : systemctl status mc-panel.service"
     echo -e "${BOLD}============================================================${NC}"
 }
