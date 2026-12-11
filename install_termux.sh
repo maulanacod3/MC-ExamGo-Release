@@ -95,24 +95,45 @@ fi
 
 # Deteksi IP WiFi / Hotspot Android
 get_android_ip() {
-    local ip=""
+    local ip="" cand=""
+    # Hanya terima IP LAN privat (192.168.x.x / 10.x.x.x / 172.16-31.x.x)
+    is_lan_ip() { echo "$1" | grep -qE '^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)'; }
+
+    # 1. ip addr per-interface (prioritas hotspot ap0 > wifi wlan0 > USB tethering)
     if command -v ip >/dev/null 2>&1; then
-        for iface in ap0 wlan0 wlan1 softap0 rndis0 eth0 rmnet_data0; do
-            ip=$(ip -4 addr show "$iface" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n 1)
-            if [ -n "$ip" ]; then
-                echo "$ip"
-                return 0
-            fi
+        for iface in ap0 wlan0 wlan1 swlan0 softap0 rndis0 eth0 rmnet_data0; do
+            cand=$(ip -4 addr show "$iface" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n 1 || true)
+            if [ -n "$cand" ] && is_lan_ip "$cand"; then echo "$cand"; return 0; fi
         done
-        ip=$(ip -4 addr 2>/dev/null | awk '/inet /{print $2}' | grep -vE '^(127\.0\.0\.1|::1)' | cut -d/ -f1 | head -n 1)
+        cand=$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | awk '{print $2}' | head -n 1 || true)
+        if [ -n "$cand" ] && is_lan_ip "$cand"; then echo "$cand"; return 0; fi
     fi
-    if [ -z "$ip" ] && command -v getprop >/dev/null 2>&1; then
-        ip=$(getprop dhcp.wlan0.ipaddress 2>/dev/null || true)
+
+    # 2. ifconfig (paket net-tools)
+    if command -v ifconfig >/dev/null 2>&1; then
+        for cand in $(ifconfig 2>/dev/null | awk '/inet /{print $2}' | sed 's/addr://' || true); do
+            if is_lan_ip "$cand"; then echo "$cand"; return 0; fi
+        done
     fi
-    if [ -z "$ip" ]; then
-        ip="127.0.0.1"
+
+    # 3. Tabel routing kernel (/proc) — tidak butuh izin netlink Android 11+
+    if [ -r /proc/net/fib_trie ]; then
+        for cand in $(awk '$1=="|--"{prev=$2} $1=="/32" && $2=="host" && $3=="LOCAL"{print prev}' /proc/net/fib_trie 2>/dev/null | sort -u || true); do
+            if is_lan_ip "$cand"; then echo "$cand"; return 0; fi
+        done
     fi
-    echo "$ip"
+
+    # 4. Termux:API (jika terpasang) & getprop
+    if command -v termux-wifi-connectioninfo >/dev/null 2>&1; then
+        cand=$(termux-wifi-connectioninfo 2>/dev/null | grep -oE '"ip": *"[0-9.]+"' | grep -oE '[0-9.]+' | head -n 1 || true)
+        if [ -n "$cand" ] && is_lan_ip "$cand"; then echo "$cand"; return 0; fi
+    fi
+    if command -v getprop >/dev/null 2>&1; then
+        cand=$(getprop dhcp.wlan0.ipaddress 2>/dev/null || true)
+        if [ -n "$cand" ] && is_lan_ip "$cand"; then echo "$cand"; return 0; fi
+    fi
+
+    echo "127.0.0.1"
 }
 
 # Smart Port Allocation (Mencari port bebas secara otomatis: 8080, 8081, 8082, dst)
@@ -148,7 +169,7 @@ install_termux_environment() {
     # 1. Install dependensi Native Termux
     log_check "Memasang paket prasyarat Termux (postgresql, curl, unzip, psmisc, openssl-tool, termux-tools, ca-certificates)..."
     pkg update -y
-    pkg install -y postgresql curl tar unzip psmisc openssl-tool termux-tools dnsutils ca-certificates || true
+    pkg install -y postgresql curl tar unzip psmisc openssl-tool termux-tools dnsutils ca-certificates net-tools iproute2 || true
 
     # 1.1 Konfigurasi DNS Resolver Termux (Mencegah error 'lookup ... connection refused [::1]:53' pada AI Gateway)
     log_check "Mengonfigurasi DNS Resolver Termux (Google & Cloudflare DNS)..."
@@ -364,23 +385,45 @@ get_cbt_port() {
 }
 
 get_wifi_ip() {
-    local ip=""
-    # 1. Coba interface wlan0, ap0 (Hotspot), rndis0 (USB Tethering), dsb
+    local cand=""
+    # Hanya terima IP LAN privat (192.168.x.x / 10.x.x.x / 172.16-31.x.x)
+    is_lan_ip() { echo "$1" | grep -qE '^(192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)'; }
+
+    # 1. ip addr per-interface (prioritas hotspot ap0 > wifi wlan0 > USB tethering)
     if command -v ip >/dev/null 2>&1; then
-        for iface in ap0 wlan0 wlan1 softap0 rndis0 eth0 rmnet_data0; do
-            ip=$(ip -4 addr show "$iface" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n 1)
-            if [ -n "$ip" ]; then
-                echo "$ip"
-                return 0
-            fi
+        for iface in ap0 wlan0 wlan1 swlan0 softap0 rndis0 eth0 rmnet_data0; do
+            cand=$(ip -4 addr show "$iface" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n 1)
+            if [ -n "$cand" ] && is_lan_ip "$cand"; then echo "$cand"; return 0; fi
         done
-        ip=$(ip -4 addr 2>/dev/null | awk '/inet /{print $2}' | grep -vE '^(127\.0\.0\.1|::1)' | cut -d/ -f1 | head -n 1)
+        cand=$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | awk '{print $2}' | head -n 1)
+        if [ -n "$cand" ] && is_lan_ip "$cand"; then echo "$cand"; return 0; fi
     fi
-    if [ -z "$ip" ] && command -v getprop >/dev/null 2>&1; then
-        ip=$(getprop dhcp.wlan0.ipaddress 2>/dev/null || true)
+
+    # 2. ifconfig (paket net-tools)
+    if command -v ifconfig >/dev/null 2>&1; then
+        for cand in $(ifconfig 2>/dev/null | awk '/inet /{print $2}' | sed 's/addr://'); do
+            if is_lan_ip "$cand"; then echo "$cand"; return 0; fi
+        done
     fi
-    [ -z "$ip" ] && ip="127.0.0.1"
-    echo "$ip"
+
+    # 3. Tabel routing kernel (/proc) — tidak butuh izin netlink Android 11+
+    if [ -r /proc/net/fib_trie ]; then
+        for cand in $(awk '$1=="|--"{prev=$2} $1=="/32" && $2=="host" && $3=="LOCAL"{print prev}' /proc/net/fib_trie 2>/dev/null | sort -u); do
+            if is_lan_ip "$cand"; then echo "$cand"; return 0; fi
+        done
+    fi
+
+    # 4. Termux:API (jika terpasang) & getprop
+    if command -v termux-wifi-connectioninfo >/dev/null 2>&1; then
+        cand=$(termux-wifi-connectioninfo 2>/dev/null | grep -oE '"ip": *"[0-9.]+"' | grep -oE '[0-9.]+' | head -n 1)
+        if [ -n "$cand" ] && is_lan_ip "$cand"; then echo "$cand"; return 0; fi
+    fi
+    if command -v getprop >/dev/null 2>&1; then
+        cand=$(getprop dhcp.wlan0.ipaddress 2>/dev/null || true)
+        if [ -n "$cand" ] && is_lan_ip "$cand"; then echo "$cand"; return 0; fi
+    fi
+
+    echo "127.0.0.1"
 }
 
 fix_dns() {
@@ -491,6 +534,12 @@ case "$ACTION" in
         echo "• HP Ini (Localhost): http://127.0.0.1:${CBT_PORT}"
         echo "• Laptop / Siswa    : http://${WIFI_IP}:${CBT_PORT}"
         echo "• Admin Login       : http://${WIFI_IP}:${CBT_PORT}/admin/login"
+        if [ "$WIFI_IP" = "127.0.0.1" ]; then
+            echo ""
+            echo "⚠️  IP jaringan belum terdeteksi. Pastikan HP tersambung Wi-Fi ATAU Hotspot aktif,"
+            echo "    lalu jalankan ulang: examgo ip"
+            echo "    (Alternatif: Pengaturan Android → Wi-Fi → ketuk jaringan → lihat 'Alamat IP')"
+        fi
         ;;
     fix-dns)
         fix_dns
